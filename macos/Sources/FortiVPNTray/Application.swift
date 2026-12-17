@@ -15,7 +15,7 @@ struct FortiVPNTrayApplication {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private let smokeTest = CommandLine.arguments.contains("--smoke-test")
     private lazy var model = AppModel(smokeTest: smokeTest)
     private var window: NSWindow!
@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var appliedLanguage: AppLanguage?
     private var appliedTheme: AppTheme?
     private let popover = NSPopover()
+    private var pendingTrayOpen: Task<Void, Never>?
     private var trayController: NSHostingController<TrayView>!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             openSettings: { [weak self] in self?.openSettings() },
             quit: { NSApp.terminate(nil) }))
         popover.contentViewController = trayController
+        popover.delegate = self
         popover.behavior = .transient
         // Immediate transitions keep rapid status-button/window actions deterministic.
         popover.animates = false
@@ -106,6 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func showWindow() {
         guard let window else { return }
+        pendingTrayOpen?.cancel()
+        pendingTrayOpen = nil
         popover.close()
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
@@ -115,11 +119,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func openSettings() { showWindow(); model.licensesVisible = false; model.settingsVisible = true }
     @objc private func showLicenses() { showWindow(); model.licensesVisible = true }
+    func popoverWillShow(_ notification: Notification) {
+        // Keep the panel on the clicked desktop, including another app's full-screen Space.
+        trayController.view.window?.collectionBehavior.formUnion([.moveToActiveSpace, .canJoinAllApplications])
+    }
     @objc private func togglePopover() {
-        if popover.isShown { popover.performClose(nil); return }
         guard let button = statusItem.button else { return }
+        if let pendingTrayOpen {
+            pendingTrayOpen.cancel()
+            self.pendingTrayOpen = nil
+            return
+        }
+        if popover.isShown {
+            // AppKit can still report a shown popover after its window was ordered out.
+            let wasVisible = trayController.view.window.map { $0.isVisible && $0.isOnActiveSpace } ?? false
+            popover.close()
+            if wasVisible { return }
+        }
+        // AppKit ignores show() while the menu bar is still positioning the button.
+        if button.visibleRect.isEmpty {
+            pendingTrayOpen = Task {
+                let deadline = ContinuousClock.now + .milliseconds(500)
+                while button.visibleRect.isEmpty && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+                guard !Task.isCancelled else { return }
+                pendingTrayOpen = nil
+                if !button.visibleRect.isEmpty { showTray(at: button) }
+            }
+            return
+        }
+        showTray(at: button)
+    }
+    private func showTray(at button: NSStatusBarButton) {
         resizePopover()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard popover.isShown else { return }
         // Accessory apps can interact with the popover without acquiring a Dock tile.
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
@@ -245,7 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         checks["connectionErrorCanBeDismissed"] = window.attachedSheet == nil
         window.performClose(nil)
         model.phase = .disconnected
-        togglePopover()
+        statusItem.button?.performClick(nil)
+        await pendingTrayOpen?.value
         try? await Task.sleep(nanoseconds: 250_000_000)
         return checks
     }
@@ -267,13 +303,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         checks["noSessionCreated"] = !model.hasSession && model.profiles.isEmpty
         checks["compactWindowSize"] = window.contentView?.bounds.size == NSSize(width: 400, height: 560)
         window.performClose(nil)
-        togglePopover()
+        statusItem.button?.performClick(nil)
+        await pendingTrayOpen?.value
         checks["trayOpensWithoutDock"] = popover.isShown && NSApp.activationPolicy() == .accessory && !window.isVisible
         checks["trayUsesSharedModel"] = trayController.rootView.model === model
         checks["trayHasUsableSize"] = popover.contentSize.width == 400 && popover.contentSize.height > 100
         try? await Task.sleep(nanoseconds: 250_000_000)
         checks.merge(await checkTrayConnectionErrors()) { _, new in new }
         let disconnectedIcon = statusItem.button?.image?.tiffRepresentation
+        popover.close()
+        // Simulate the empty menu bar frame observed during startup.
+        if let button = statusItem.button {
+            let frame = button.frame
+            button.frame = frame.offsetBy(dx: -frame.maxX, dy: 0)
+            button.sendAction(button.action, to: button.target)
+            checks["trayWaitsForAnchor"] = pendingTrayOpen != nil && !popover.isShown
+            button.sendAction(button.action, to: button.target)
+            checks["secondClickCancelsPendingTray"] = pendingTrayOpen == nil && !popover.isShown
+            button.sendAction(button.action, to: button.target)
+            button.frame = frame
+            checks["trayAnchorRestored"] = !button.visibleRect.isEmpty
+            await pendingTrayOpen?.value
+            checks["trayOpensWhenAnchorReady"] = popover.isShown && trayController.view.window?.isVisible == true
+            popover.close()
+        }
         var fixture = VPNProfile()
         fixture.name = "Example VPN"
         model.profiles = [fixture]; model.selectedID = fixture.id; model.activeID = fixture.id
@@ -311,6 +364,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.trafficHistory = (0..<60).map { (index: Int) -> AppModel.TrafficSample in
             .init(download: index % 7 == 0 ? Double(index * 180) : 0, upload: index % 9 == 0 ? Double(index * 70) : 0)
         }
+        statusItem.button?.performClick(nil)
+        checks["connectedClickShowsTray"] = popover.isShown && trayController.view.window?.isVisible == true
+        statusItem.button?.performClick(nil)
+        checks["secondClickHidesTray"] = !popover.isShown && trayController.view.window?.isVisible != true
+        statusItem.button?.performClick(nil)
+        checks["thirdClickReopensTray"] = popover.isShown && trayController.view.window?.isVisible == true
+        // Reproduce a panel that was ordered offscreen without closing the popover.
+        trayController.view.window?.orderOut(nil)
+        checks["trayWindowOrderedOut"] = popover.isShown && trayController.view.window?.isVisible == false
+        // Let AppKit finish processing the window's loss of key status before the next click.
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        statusItem.button?.performClick(nil)
+        checks["oneClickRestoresHiddenTray"] = popover.isShown && trayController.view.window?.isVisible == true
+            && trayController.view.window?.isOnActiveSpace == true && !window.isVisible
         try? await Task.sleep(nanoseconds: 250_000_000)
         refreshStatusIcon()
         resizePopover()
@@ -337,7 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if popover.isShown { togglePopover() }
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["trayClosesWithoutDock"] = !popover.isShown && NSApp.activationPolicy() == .accessory
-        togglePopover()
+        statusItem.button?.performClick(nil)
         try? await Task.sleep(nanoseconds: 300_000_000)
         showWindow()
         try? await Task.sleep(nanoseconds: 300_000_000)
