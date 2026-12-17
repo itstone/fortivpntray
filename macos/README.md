@@ -37,6 +37,16 @@ Set `FORTIVPNTRAY_OUTPUT_DIR="$PWD/macos/dist/development"` when building to a s
 
 The build produces an ad-hoc signed `.app` and `macos/dist/fortivpntray-macos-arm64.zip`; it is not a notarized distribution. Node/npm are not required. The Rust build compiles only the standalone helper package.
 
+## Publish a release
+
+Run this from a logged-in Apple Silicon Mac with the build tools above and GitHub CLI (`brew install gh`). Use a GitHub account with write access to `itstone/fortivpntray`. The script uses the dedicated macOS Keychain entry `github.com/itstone/fortivpntray-release` for account `itstone` when available. Otherwise it uses the normal GitHub CLI login.
+
+1. Update the version and build number in `macos/Resources/Info.plist` and add `docs/releases/vX.Y.Z.md` for the new version.
+2. Commit the release changes and push the commit and matching `vX.Y.Z` tag. Pushing a tag alone does not publish a release.
+3. From a clean checkout of that commit, run `macos/scripts/release.sh` at the repository root.
+
+The script runs the Swift and helper tests, builds a fresh signed app, runs the isolated AppKit checks and verifies the ZIP. It checks the tag against the local commit before publishing `fortivpntray-macos-arm64.zip` and `SHA256SUMS` as the latest GitHub Release. For a local build without publishing, use `macos/scripts/build.sh`.
+
 ## Application behavior
 
 - Closing the main window switches the app to Accessory mode: no running Dock icon, but the status item and VPN remain. Open it from the menu bar to restore the window and Dock icon. Minimize retains normal macOS behavior.

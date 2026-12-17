@@ -89,7 +89,7 @@ If the selected Xcode installation is unavailable, select an installed Command L
 DEVELOPER_DIR=/Library/Developer/CommandLineTools macos/scripts/build.sh
 ```
 
-The [native CI workflow](.github/workflows/native.yml) tests and builds the Apple Silicon app and uploads its ZIP as a workflow artifact. Version tags publish the tested ZIP and SHA256 checksums to GitHub Releases. There is no Homebrew cask.
+Maintainers [build and publish releases locally](macos/README.md#publish-a-release) with GitHub CLI. Pushes, tags and pull requests no longer start GitHub Actions builds. There is no Homebrew cask.
 
 ## First connection
 
