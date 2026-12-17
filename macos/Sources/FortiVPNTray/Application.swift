@@ -54,7 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.setFrame(NSRect(x: 0, y: 0, width: 400, height: 560), display: false)
         window.center()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.toolTip = AppIdentity.displayName
         trayController = NSHostingController(rootView: TrayView(model: model,
             openWindow: { [weak self] in self?.showWindow() },
             openSettings: { [weak self] in self?.openSettings() },
@@ -164,8 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func refreshStatusIcon() {
         guard let button = statusItem?.button else { return }
         let statusText = "\(AppIdentity.displayName) · \(model.t(model.phase.rawValue))"
-        // Reassigning a tooltip during telemetry updates can keep its help tag alive.
-        guard button.toolTip != statusText else { return }
+        guard button.image?.accessibilityDescription != statusText else { return }
         let symbol: String
         let color: NSColor?
         switch model.phase {
@@ -178,7 +176,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let color { image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color])) }
         image?.isTemplate = color == nil
         button.image = image
-        button.toolTip = statusText
     }
     private func menuItem(_ title: String, action: Selector) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -223,17 +220,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return true
         } catch { return false }
     }
+    private func hasTrayStatusWithoutTooltip(_ status: String) -> Bool {
+        guard let button = statusItem.button else { return false }
+        return button.toolTip == nil && button.image?.accessibilityDescription == "fortivpntray · \(status)"
+    }
     private func checkTrayConnectionErrors() async -> [String: Bool] {
         var checks: [String: Bool] = [:]
         model.phase = .connecting
         try? await Task.sleep(nanoseconds: 250_000_000)
-        checks["connectingStatusTooltip"] = statusItem.button?.toolTip == "fortivpntray · Connecting…"
+        checks["connectingStatusWithoutTooltip"] = hasTrayStatusWithoutTooltip("Connecting…")
         checks["connectingFromTrayKeepsWindowHidden"] = !window.isVisible && NSApp.activationPolicy() == .accessory
         let connectionError = "Synthetic connection failure (no VPN started)."
         model.phase = .failed
         model.error = connectionError
         try? await Task.sleep(nanoseconds: 250_000_000)
-        checks["failedStatusTooltip"] = statusItem.button?.toolTip == "fortivpntray · Connection error"
+        checks["failedStatusWithoutTooltip"] = hasTrayStatusWithoutTooltip("Connection error")
         checks["trayConnectionErrorKeepsWindowHidden"] = !window.isVisible && NSApp.activationPolicy() == .accessory
         checks["hiddenConnectionErrorRetained"] = model.error == connectionError && trayController.rootView.model.error == connectionError
         trayController.rootView.openWindow()
@@ -260,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.performClose(nil)
         checks["closeHidesWindowAndDock"] = !window.isVisible && NSApp.activationPolicy() == .accessory
         checks["statusItemRetained"] = statusItem.button != nil
-        checks["disconnectedStatusTooltip"] = statusItem.button?.toolTip == "fortivpntray · Disconnected"
+        checks["disconnectedStatusWithoutTooltip"] = hasTrayStatusWithoutTooltip("Disconnected")
         showWindow()
         checks["reopenRestoresWindowAndDock"] = window.isVisible && NSApp.activationPolicy() == .regular
         checks["noSessionCreated"] = !model.hasSession && model.profiles.isEmpty
@@ -314,7 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshStatusIcon()
         resizePopover()
         checks["connectedIconDiffers"] = statusItem.button?.image?.tiffRepresentation != disconnectedIcon && statusItem.button?.image?.isTemplate == false
-        checks["connectedStatusTooltip"] = statusItem.button?.toolTip == "fortivpntray · Connected"
+        checks["connectedStatusWithoutTooltip"] = hasTrayStatusWithoutTooltip("Connected")
         checks["traySharesLiveTelemetry"] = trayController.rootView.model.ip == "10.2.3.4" && trayController.rootView.model.trafficHistory.count == 60
         var tooltipUpdates = 0
         let tooltipObservation = statusItem.button?.observe(\.toolTip) { _, _ in tooltipUpdates += 1 }
@@ -414,7 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 let menuTitle = language == .simplifiedChinese ? "设置…" : "Settings…"
                 let expectedStatus = language == .simplifiedChinese ? "已连接" : "Connected"
-                checks["\(name)-menuAndTrayLanguage"] = NSApp.mainMenu?.items.first?.submenu?.items.contains(where: { $0.title == menuTitle }) == true && statusItem.button?.toolTip?.contains(expectedStatus) == true
+                checks["\(name)-menuAndTrayLanguage"] = NSApp.mainMenu?.items.first?.submenu?.items.contains(where: { $0.title == menuTitle }) == true && hasTrayStatusWithoutTooltip(expectedStatus)
                 let expectedAppearance: NSAppearance.Name = theme == .dark ? .darkAqua : .aqua
                 checks["\(name)-nativeAppearance"] = window.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance && popover.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance
                 checks["\(name)-sessionPreserved"] = model.activeID == additional.id && model.selectedID == selectedBeforePreferences && model.phase == .connected && model.ip == "10.2.3.4"
