@@ -17,9 +17,12 @@ public struct ConfigurationStore {
     }
     private func write<T: Encodable>(_ value: T, to name: String) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(value).write(to: directory.appendingPathComponent(name), options: .atomic)
+        let fileURL = directory.appendingPathComponent(name)
+        try encoder.encode(value).write(to: fileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 }
 

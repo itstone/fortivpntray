@@ -8,6 +8,12 @@ if [[ "$(uname -m)" != arm64 ]]; then
   exit 1
 fi
 export MACOSX_DEPLOYMENT_TARGET=13.0
+swift_helper_version="$(sed -n 's/.*helperVersion = "\([^"]*\)".*/\1/p' "$macos_dir/Sources/FortiVPNCore/Models.swift" | head -n 1)"
+cargo_helper_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$macos_dir/helper/Cargo.toml" | head -n 1)"
+if [[ -z "$swift_helper_version" || "$swift_helper_version" != "$cargo_helper_version" ]]; then
+  echo "Helper version mismatch: Models.swift ($swift_helper_version) != helper/Cargo.toml ($cargo_helper_version)" >&2
+  exit 1
+fi
 swift build --package-path "$macos_dir" --configuration release --product fortivpntray
 binary_dir="$(swift build --package-path "$macos_dir" --configuration release --show-bin-path)"
 cargo build --manifest-path "$macos_dir/helper/Cargo.toml" --locked --release -p openvpngui-helper
@@ -20,6 +26,7 @@ if [[ ! -f "$rust_notices" ]]; then
 fi
 output_dir="${FORTIVPNTRAY_OUTPUT_DIR:-$macos_dir/dist}"
 app_path="$output_dir/fortivpntray.app"
+rm -rf "$app_path"
 mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources"
 cp "$binary_dir/fortivpntray" "$app_path/Contents/MacOS/fortivpntray"
 cp "$macos_dir/helper/target/release/openvpngui-helper" "$app_path/Contents/Resources/openvpngui-helper"

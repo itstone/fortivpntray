@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ServiceManagement
 import FortiVPNCore
 
 @MainActor
@@ -7,7 +8,13 @@ final class AppModel: ObservableObject {
     enum Phase: String { case disconnected = "Disconnected", connecting = "Connecting…", waiting = "Waiting for SSO…", connected = "Connected", disconnecting = "Disconnecting…", failed = "Connection error" }
     struct CertificatePrompt: Identifiable { let id = UUID(); let profileID: String; let digest: String }
     @Published var profiles: [VPNProfile] = []
-    @Published var selectedID: String?
+    @Published var selectedID: String? {
+        didSet {
+            guard !isInitializing, !smokeTest, storageAvailable, settings.lastProfileID != selectedID else { return }
+            settings.lastProfileID = selectedID
+            saveSettings()
+        }
+    }
     @Published var phase: Phase = .disconnected
     @Published var activeID: String?
     @Published var ip = ""
@@ -15,7 +22,11 @@ final class AppModel: ObservableObject {
     @Published var logs: [String] = []
     @Published var error: String?
     @Published var mainWindowVisible = false
+    @Published var trayPopoverVisible = false
     @Published var settings = AppSettings()
+    @Published var launchAtLogin = false
+    @Published var launchAtLoginNeedsApproval = false
+    @Published var launchAtLoginFeedback: String?
     @Published var helperStatus: HelperInstallationStatus?
     @Published var helperRefreshing = false
     @Published var helperOperation = ""
@@ -41,7 +52,12 @@ final class AppModel: ObservableObject {
     private let engine = VPNEngine()
     private var generation = UUID()
     private var operation: Task<Void, Never>?
+    private var wakeCheckTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
     private var previousSample: (Date, UInt64, UInt64)?
+    private var sessionBaseReceived: UInt64 = 0
+    private var sessionBaseSent: UInt64 = 0
+    private var isInitializing = true
     let smokeTest: Bool
     var localizer: AppLocalizer { AppLocalizer(language: settings.language) }
     func t(_ key: String) -> String { localizer.text(key) }
@@ -49,8 +65,21 @@ final class AppModel: ObservableObject {
         String(format: t(key), locale: Locale(identifier: settings.language.rawValue), arguments: arguments)
     }
     func message(_ source: String) -> String { localizer.message(source) }
-    var colorScheme: ColorScheme { settings.theme == .dark ? .dark : .light }
-    var appearanceName: NSAppearance.Name { settings.theme == .dark ? .darkAqua : .aqua }
+    var colorScheme: ColorScheme? {
+        switch settings.theme {
+        case .system: return nil
+        case .dark: return .dark
+        case .light: return .light
+        }
+    }
+    var appearanceName: NSAppearance.Name? {
+        switch settings.theme {
+        case .system: return nil
+        case .dark: return .darkAqua
+        case .light: return .aqua
+        }
+    }
+    var nsAppearance: NSAppearance? { appearanceName.flatMap(NSAppearance.init(named:)) }
     var selected: VPNProfile? { profiles.first { $0.id == selectedID } }
     var hasSession: Bool { activeID != nil }
     var mayEdit: Bool { !hasSession && storageAvailable }
@@ -66,13 +95,59 @@ final class AppModel: ObservableObject {
         do {
             profiles = try store.profiles()
             settings = try store.settings()
-            selectedID = profiles.first?.id
+            if let lastID = settings.lastProfileID, profiles.contains(where: { $0.id == lastID }) {
+                selectedID = lastID
+            } else {
+                selectedID = profiles.first?.id
+            }
         } catch {
             storageAvailable = false
             self.error = "Cannot read existing configuration. The files have been preserved. \(error.localizedDescription)"
         }
-        if !smokeTest { refreshHelper() }
+        isInitializing = false
+        if !smokeTest {
+            refreshHelper()
+            refreshLaunchAtLogin()
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleSystemWake() }
+            }
+        }
     }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
+    func refreshLaunchAtLogin() {
+        guard !smokeTest else { return }
+        let status = SMAppService.mainApp.status
+        launchAtLogin = (status == .enabled || status == .requiresApproval)
+        launchAtLoginNeedsApproval = (status == .requiresApproval)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginFeedback = nil
+        guard !smokeTest else {
+            launchAtLogin = enabled
+            launchAtLoginNeedsApproval = false
+            return
+        }
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            refreshLaunchAtLogin()
+        } catch {
+            refreshLaunchAtLogin()
+            launchAtLoginFeedback = "Could not update Launch at Login: \(error.localizedDescription)"
+        }
+    }
+
     func save(_ profile: VPNProfile, password: String) throws {
         guard maySave(profile) else { throw VPNError("Cannot save this profile while connected or configuration storage is unavailable.") }
         let profile = try profile.validated()
@@ -107,41 +182,52 @@ final class AppModel: ObservableObject {
     }
     func connect() {
         guard !hasSession, !helperBusy, storageAvailable, let profile = selected else { return }
+        wakeCheckTask?.cancel()
+        wakeCheckTask = nil
         let token = UUID()
         generation = token
         activeID = profile.id
         phase = .connecting
         logs = []; ip = ""; since = nil; error = nil; samlURL = nil
-        received = 0; sent = 0; downloadRate = 0; uploadRate = 0; previousSample = nil
+        received = 0; sent = 0; downloadRate = 0; uploadRate = 0
+        previousSample = nil; sessionBaseReceived = 0; sessionBaseSent = 0
         trafficHistory = []; lastHistorySample = .distantPast
-        let settings = self.settings
+        let initialSettings = self.settings
         operation = Task {
             do {
                 let password = profile.authType == .password ? try Keychain.password(for: profile.id) : nil
-                try await engine.start(profile: profile, password: password, settings: settings)
+                try await engine.start(profile: profile, password: password, settings: initialSettings)
                 guard generation == token else { return }
                 while !Task.isCancelled && generation == token {
                     let result = try await engine.poll()
                     guard generation == token else { return }
-                    for line in result.lines where settings.debugMode || !line.contains("DEBUG:") { appendLog(line) }
+                    let debugEnabled = self.settings.debugMode
+                    for line in result.lines where debugEnabled || !line.contains("DEBUG:") { appendLog(line) }
                     for event in result.events {
                         switch event {
-                        case .connected(let address): phase = .connected; ip = address; since = since ?? Date(); samlURL = nil
-                        case .disconnected: appendLog("The tunnel is down; waiting for process cleanup.")
+                        case .connected(let address):
+                            phase = .connected; ip = address; since = since ?? Date(); samlURL = nil
+                        case .disconnected:
+                            if phase == .connected { phase = .connecting }
+                            downloadRate = 0; uploadRate = 0; previousSample = nil
+                            appendLog("The tunnel is down; waiting for process cleanup.")
                         case .saml(let url):
                             phase = .waiting; samlURL = url
                             NSWorkspace.shared.open(url)
-                        case .certificate(let digest): certificate = CertificatePrompt(profileID: profile.id, digest: digest)
+                        case .certificate(let digest):
+                            certificate = CertificatePrompt(profileID: profile.id, digest: digest)
                         }
                     }
                     updateBandwidth(result)
                     if let message = result.exitMessage {
                         phase = .failed; activeID = nil; self.error = message
-                        downloadRate = 0; uploadRate = 0; since = nil; ip = ""
+                        downloadRate = 0; uploadRate = 0; since = nil; ip = ""; samlURL = nil
                         appendLog(message)
                         return
                     }
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                    // Poll briskly when UI is visible or handshaking; relax in background to save wakeups.
+                    let needsFastPoll = mainWindowVisible || trayPopoverVisible || phase != .connected
+                    try await Task.sleep(nanoseconds: needsFastPoll ? 400_000_000 : 1_500_000_000)
                 }
             } catch is CancellationError { }
             catch {
@@ -151,6 +237,7 @@ final class AppModel: ObservableObject {
                 activeID = running ? profile.id : nil
                 phase = .failed
                 downloadRate = 0; uploadRate = 0
+                if !running { samlURL = nil }
                 self.error = error.localizedDescription
                 appendLog(error.localizedDescription)
             }
@@ -164,6 +251,8 @@ final class AppModel: ObservableObject {
         }
     }
     func shutdown() async throws {
+        wakeCheckTask?.cancel()
+        wakeCheckTask = nil
         generation = UUID()
         let starting = operation
         starting?.cancel()
@@ -174,10 +263,17 @@ final class AppModel: ObservableObject {
         try await engine.stop()
         activeID = nil; phase = .disconnected; since = nil; samlURL = nil
         ip = ""; downloadRate = 0; uploadRate = 0
+        previousSample = nil; sessionBaseReceived = 0; sessionBaseSent = 0
         operation = nil
+    }
+    func cancelCertificatePrompt() {
+        certificate = nil
+        error = nil
+        if hasSession { disconnect() }
     }
     func trustCertificate(_ prompt: CertificatePrompt) {
         certificate = nil
+        error = nil
         Task {
             do {
                 try await shutdown()
@@ -186,6 +282,29 @@ final class AppModel: ObservableObject {
                 try save(profile, password: "")
                 connect()
             } catch { self.error = error.localizedDescription }
+        }
+    }
+    private func handleSystemWake() {
+        guard hasSession, phase == .connected || phase == .connecting || phase == .waiting else { return }
+        wakeCheckTask?.cancel()
+        let token = generation
+        wakeCheckTask = Task {
+            // Allow macOS Wi-Fi/Ethernet a moment to re-associate after wake before judging tunnel health.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, generation == token, hasSession else { return }
+            let alive = await engine.isTunnelInterfaceAlive()
+            guard !Task.isCancelled, generation == token, hasSession else { return }
+            if !alive {
+                appendLog(t("Tunnel lost after sleep; cleaning up session."))
+                do {
+                    try await shutdown()
+                    phase = .failed
+                    error = "VPN disconnected after sleep. Click Connect to reconnect."
+                } catch {
+                    self.error = error.localizedDescription
+                    phase = .failed
+                }
+            }
         }
     }
     func refreshDependencies() {
@@ -267,15 +386,37 @@ final class AppModel: ObservableObject {
     private func updateBandwidth(_ result: PollResult) {
         guard phase == .connected else { return }
         let now = Date()
-        if let (last, rx, tx) = previousSample {
+        var newDown = downloadRate
+        var newUp = uploadRate
+        if let (last, prevRx, prevTx) = previousSample {
             let elapsed = max(now.timeIntervalSince(last), 0.001)
-            downloadRate = Double(result.received >= rx ? result.received - rx : 0) / elapsed
-            uploadRate = Double(result.sent >= tx ? result.sent - tx : 0) / elapsed
+            let rxDelta: UInt64
+            if result.received >= prevRx {
+                rxDelta = result.received - prevRx
+            } else {
+                // Interface recreated (e.g. --persistent reconnect): preserve cumulative totals.
+                sessionBaseReceived &+= prevRx
+                rxDelta = result.received
+            }
+            let txDelta: UInt64
+            if result.sent >= prevTx {
+                txDelta = result.sent - prevTx
+            } else {
+                sessionBaseSent &+= prevTx
+                txDelta = result.sent
+            }
+            newDown = Double(rxDelta) / elapsed
+            newUp = Double(txDelta) / elapsed
         }
         previousSample = (now, result.received, result.sent)
-        received = result.received; sent = result.sent
+        let totalReceived = sessionBaseReceived &+ result.received
+        let totalSent = sessionBaseSent &+ result.sent
+        if downloadRate != newDown { downloadRate = newDown }
+        if uploadRate != newUp { uploadRate = newUp }
+        if received != totalReceived { received = totalReceived }
+        if sent != totalSent { sent = totalSent }
         if now.timeIntervalSince(lastHistorySample) >= 2 {
-            trafficHistory.append(TrafficSample(download: downloadRate, upload: uploadRate))
+            trafficHistory.append(TrafficSample(download: newDown, upload: newUp))
             if trafficHistory.count > 60 { trafficHistory.removeFirst(trafficHistory.count - 60) }
             lastHistorySample = now
         }

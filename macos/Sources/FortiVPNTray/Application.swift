@@ -16,6 +16,18 @@ struct FortiVPNTrayApplication {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+    private struct PopoverLayoutSignature: Equatable {
+        let phase: AppModel.Phase
+        let hasSession: Bool
+        let profileCount: Int
+        let error: String?
+        let hasCertificate: Bool
+        let hasSAML: Bool
+        let language: AppLanguage
+        let theme: AppTheme
+        let helperBusy: Bool
+    }
+
     private let smokeTest = CommandLine.arguments.contains("--smoke-test")
     private lazy var model = AppModel(smokeTest: smokeTest)
     private var window: NSWindow!
@@ -24,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var quitting = false
     private var appliedLanguage: AppLanguage?
     private var appliedTheme: AppTheme?
+    private var lastPopoverLayout: PopoverLayoutSignature?
+    private var uiRefreshScheduled = false
     private let popover = NSPopover()
     private var pendingTrayOpen: Task<Void, Never>?
     private var trayController: NSHostingController<TrayView>!
@@ -35,7 +49,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             NSApp.terminate(nil)
             return
         }
-        NSApp.setActivationPolicy(.regular)
+        let startHidden = !smokeTest && model.settings.startInMenuBar
+        NSApp.setActivationPolicy(startHidden ? .accessory : .regular)
         configureApplicationMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 560), styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = AppIdentity.displayName
@@ -48,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         window.titlebarAppearsTransparent = true
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.appearance = NSAppearance(named: model.appearanceName)
+        window.appearance = model.nsAppearance
         window.standardWindowButton(.zoomButton)?.isEnabled = false
         // fullSizeContentView includes the title bar; set the outer frame explicitly
         // so AppKit does not add title-bar height to the 400 x 560 design.
@@ -57,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         trayController = NSHostingController(rootView: TrayView(model: model,
             openWindow: { [weak self] in self?.showWindow() },
+            openLogs: { [weak self] in self?.openLogs() },
             openSettings: { [weak self] in self?.openSettings() },
             quit: { NSApp.terminate(nil) }))
         popover.contentViewController = trayController
@@ -64,22 +80,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.behavior = .transient
         // Immediate transitions keep rapid status-button/window actions deterministic.
         popover.animates = false
-        popover.appearance = NSAppearance(named: model.appearanceName)
+        popover.appearance = model.nsAppearance
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePopover)
         applyPresentationPreferences()
         refreshStatusIcon()
         subscription = model.objectWillChange.sink { [weak self] _ in
+            guard let self, !self.uiRefreshScheduled else { return }
+            self.uiRefreshScheduled = true
             DispatchQueue.main.async {
-                self?.applyPresentationPreferences()
-                self?.refreshStatusIcon()
-                self?.resizePopover()
+                self.uiRefreshScheduled = false
+                self.applyPresentationPreferences()
+                self.refreshStatusIcon()
+                self.resizePopoverIfNeeded()
             }
         }
-        showWindow()
+        if !startHidden { showWindow() }
         if smokeTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { Task { await self.runSmokeTest() } }
         }
+    }
+    private func currentPopoverLayoutSignature() -> PopoverLayoutSignature {
+        PopoverLayoutSignature(
+            phase: model.phase,
+            hasSession: model.hasSession,
+            profileCount: model.profiles.count,
+            error: model.error,
+            hasCertificate: model.certificate != nil,
+            hasSAML: model.samlURL != nil,
+            language: model.settings.language,
+            theme: model.settings.theme,
+            helperBusy: model.helperBusy
+        )
     }
     private func applyPresentationPreferences() {
         if appliedLanguage != model.settings.language {
@@ -88,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         if appliedTheme != model.settings.theme {
             appliedTheme = model.settings.theme
-            let appearance = NSAppearance(named: model.appearanceName)
+            let appearance = model.nsAppearance
             NSApp.appearance = appearance
             window?.appearance = appearance
             popover.appearance = appearance
@@ -111,17 +143,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         pendingTrayOpen?.cancel()
         pendingTrayOpen = nil
         popover.close()
+        model.trayPopoverVisible = false
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         model.mainWindowVisible = true
         NSApp.activate(ignoringOtherApps: true)
     }
-    @objc private func openSettings() { showWindow(); model.licensesVisible = false; model.settingsVisible = true }
+    @objc private func openSettings() { showWindow(); model.licensesVisible = false; model.tab = "connection"; model.settingsVisible = true }
+    @objc private func openLogs() { showWindow(); model.licensesVisible = false; model.settingsVisible = false; model.tab = "logs" }
     @objc private func showLicenses() { showWindow(); model.licensesVisible = true }
     func popoverWillShow(_ notification: Notification) {
         // Keep the panel on the clicked desktop, including another app's full-screen Space.
         trayController.view.window?.collectionBehavior.formUnion([.moveToActiveSpace, .canJoinAllApplications])
+        model.trayPopoverVisible = true
+    }
+    func popoverDidClose(_ notification: Notification) {
+        model.trayPopoverVisible = false
     }
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
@@ -134,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             // AppKit can still report a shown popover after its window was ordered out.
             let wasVisible = trayController.view.window.map { $0.isVisible && $0.isOnActiveSpace } ?? false
             popover.close()
+            model.trayPopoverVisible = false
             if wasVisible { return }
         }
         // AppKit ignores show() while the menu bar is still positioning the button.
@@ -155,12 +194,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         resizePopover()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         guard popover.isShown else { return }
+        model.trayPopoverVisible = true
         // Accessory apps can interact with the popover without acquiring a Dock tile.
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
     }
+    private func resizePopoverIfNeeded() {
+        guard popover.isShown else { return }
+        let signature = currentPopoverLayoutSignature()
+        guard signature != lastPopoverLayout else { return }
+        resizePopover()
+    }
     private func resizePopover() {
         guard let trayController else { return }
+        lastPopoverLayout = currentPopoverLayoutSignature()
         trayController.view.layoutSubtreeIfNeeded()
         popover.contentSize = trayController.view.fittingSize
     }
@@ -483,8 +530,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 let menuTitle = language == .simplifiedChinese ? "设置…" : "Settings…"
                 let expectedStatus = language == .simplifiedChinese ? "已连接" : "Connected"
                 checks["\(name)-menuAndTrayLanguage"] = NSApp.mainMenu?.items.first?.submenu?.items.contains(where: { $0.title == menuTitle }) == true && hasTrayStatusWithoutTooltip(expectedStatus)
-                let expectedAppearance: NSAppearance.Name = theme == .dark ? .darkAqua : .aqua
-                checks["\(name)-nativeAppearance"] = window.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance && popover.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance
+                if theme == .system {
+                    checks["\(name)-nativeAppearance"] = window.appearance == nil && popover.appearance == nil
+                } else {
+                    let expectedAppearance: NSAppearance.Name = theme == .dark ? .darkAqua : .aqua
+                    checks["\(name)-nativeAppearance"] = window.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance && popover.appearance?.bestMatch(from: [.darkAqua, .aqua]) == expectedAppearance
+                }
                 checks["\(name)-sessionPreserved"] = model.activeID == additional.id && model.selectedID == selectedBeforePreferences && model.phase == .connected && model.ip == "10.2.3.4"
                 checks["\(name)-mainSnapshot"] = snapshot(window.contentView!, name: "main-\(name)")
                 resizePopover()
@@ -494,7 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 checks["\(name)-settingsSnapshot"] = snapshot(window.contentView!, name: "settings-\(name)")
                 let settingsViews = descendants(window.contentView!)
                 let segments = settingsViews.compactMap { $0 as? NSSegmentedControl }
-                checks["\(name)-settingsSegmentedControls"] = segments.count == 2 && segments.allSatisfy { $0.segmentCount == 2 }
+                checks["\(name)-settingsSegmentedControls"] = segments.count == 2 && segments[0].segmentCount == 2 && segments[1].segmentCount == 3
                 if let scroll = settingsViews.compactMap({ $0 as? NSScrollView }).first, let document = scroll.documentView {
                     scroll.scrollerStyle = .overlay
                     scroll.hasVerticalScroller = true
@@ -530,10 +581,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         checks["chineseLightLicenses"] = snapshot(window.contentView!, name: "licenses-zh-Hans-light")
         model.licensesVisible = false
         model.certificate = AppModel.CertificatePrompt(profileID: additional.id, digest: String(repeating: "a", count: 64))
+        model.error = "ERROR: Gateway certificate validation failed."
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["chineseLightCertificateSheet"] = window.attachedSheet != nil && window.attachedSheet?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua
-        model.certificate = nil
+        model.cancelCertificatePrompt()
         try? await Task.sleep(nanoseconds: 300_000_000)
+        checks["cancelCertificateClearsPendingError"] = model.certificate == nil && model.error == nil && window.attachedSheet == nil
         model.error = "Helper unavailable. Install or repair it in Settings before connecting."
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["chineseLightErrorAlert"] = window.attachedSheet != nil && window.attachedSheet?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua

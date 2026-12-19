@@ -1,14 +1,14 @@
 import Foundation
 import Darwin
 
-public struct HelperResponse: Decodable {
+public struct HelperResponse: Decodable, Sendable {
     public let ok: Bool
     public let error: String?
     public let pid: Int32?
     public let version: String?
 }
 
-public struct HelperClient {
+public struct HelperClient: Sendable {
     public let socketPath: String
     private let timeoutSeconds: Int
     public init(socketPath: String = AppIdentity.socketPath, timeoutSeconds: Int = 30) {

@@ -39,6 +39,10 @@ struct CoreTests {
         expectEqual(chinese.text("Settings"), "设置")
         expectEqual(chinese.text("Connected"), "已连接")
         expectEqual(chinese.text("Light"), "浅色")
+        expectEqual(chinese.text("System"), "跟随系统")
+        expectEqual(chinese.text("Launch at login"), "登录时启动")
+        expectEqual(chinese.text("Start in menu bar"), "启动时驻留菜单栏")
+        expectEqual(chinese.text("Copied"), "已复制")
         expectEqual(english.text("Settings"), "Settings")
         expectEqual(chinese.format("Delete %@?", "公司 VPN 100%"), "删除 公司 VPN 100%？")
         expectEqual(chinese.message("The helper version is 0.1.8. Install the bundled version in Settings."), "辅助程序版本为 0.1.8，请在设置中安装内嵌版本。")
@@ -156,30 +160,66 @@ struct CoreTests {
         var p = profile(); p.port = 65536; expectThrows(try p.validated())
         p.port = 0; expectThrows(try p.validated())
     }
-    @Test func testPasswordArgumentsRequireCredentials() throws {
+    @Test func testSystemThemeStartupAndLastProfilePersist() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("fortivpntray-new-settings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ConfigurationStore(directory: directory)
+        var settings = AppSettings()
+        settings.theme = .system
+        settings.startInMenuBar = true
+        settings.lastProfileID = "profile-2"
+        try store.save(settings: settings)
+        expectEqual(try store.settings(), settings)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: directory.path)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("settings.json").path)
+        expectEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        expectEqual((fileAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data(#"{}"#.utf8))
+        expectEqual(legacy.theme, .dark)
+        expectFalse(legacy.startInMenuBar)
+        expectNil(legacy.lastProfileID)
+    }
+    @Test func testPasswordArgumentsExcludePasswordFromCLI() throws {
         var p = profile()
         expectThrows(try p.arguments(password: nil))
+        expectThrows(try p.arguments(password: "line1\nline2"))
         p.username = " "; expectThrows(try p.arguments(password: "secret"))
         p.username = "alice"
         let args = try p.arguments(password: "x ' $ \\ y")
-        expectEqual(Array(args.prefix(5)), ["vpn.example.com:8443", "-u", "alice", "-p", "x ' $ \\ y"])
+        expectEqual(Array(args.prefix(3)), ["vpn.example.com:8443", "-u", "alice"])
+        expectFalse(args.contains("-p"))
+        expectFalse(args.contains("x ' $ \\ y"))
         expectTrue(args.contains("--set-dns=0"))
     }
     @Test func testSAMLArgumentsDoNotIncludePassword() throws {
-        var p = profile(); p.authType = .saml; p.realm = "staff"
+        var p = profile(); p.authType = .saml; p.realm = "  staff  "
         let args = try p.arguments(password: "unused")
         expectTrue(args.contains("--saml-login")); expectTrue(args.contains("--realm=staff"))
         expectFalse(args.contains("-p")); expectFalse(args.contains("unused"))
+        p.realm = "bad realm"
+        expectThrows(try p.validated())
     }
-    @Test func testExtraArgumentsCannotOverrideCredentialsOrDNS() {
-        for arg in ["--pppd-plugin=/tmp/x", "--config=/tmp/x", "-c/tmp/x", "-psecret", "--set-dns=1", "--cookie=secret", "--saml-login=9999", "--realm=other"] {
+    @Test func testExtraArgumentsAllowlistRejectsDangerousFlags() {
+        for arg in [
+            "--pppd-plugin=/tmp/x", "--config=/tmp/x", "-c/tmp/x", "-psecret",
+            "--pinentry=/tmp/evil.sh", "--pppd-log=/etc/evil", "--pppd-ipparam=foo",
+            "--no-dns", "--cookie-on-stdin", "--ca-file=/tmp/ca.pem",
+            "--set-dns=1", "--cookie=secret", "--saml-login=9999", "--realm=other",
+            "--unknown-flag=1"
+        ] {
             expectThrows(try Validation.extraArguments([arg]))
         }
-        expectNoThrow(try Validation.extraArguments(["--persistent=5", "--pppd-use-syslog=1"]))
+        expectNoThrow(try Validation.extraArguments([
+            "--persistent=5", "--pppd-use-syslog=1", "--half-internet-routes=1",
+            "--sni=gw.example.com", "--min-tls=1.2", "--no-ftm-push"
+        ]))
     }
-    @Test func testCertificateFingerprintsValidated() throws {
-        var p = profile(); p.trustedCerts = [String(repeating: "a", count: 64)]
-        expectTrue(try p.arguments(password: "secret").contains("--trusted-cert=" + p.trustedCerts[0]))
+    @Test func testCertificateFingerprintsNormalizedAndValidated() throws {
+        var p = profile()
+        let colonDigest = Array(repeating: "AB", count: 32).joined(separator: ":")
+        p.trustedCerts = ["  \(colonDigest)  "]
+        let args = try p.arguments(password: "secret")
+        expectTrue(args.contains("--trusted-cert=" + String(repeating: "ab", count: 32)))
         p.trustedCerts = ["abc"]; expectThrows(try p.validated())
     }
     @Test func testShellQuotingPreservesLiteralMetacharacters() throws {
@@ -226,8 +266,40 @@ struct CoreTests {
         expectEqual(parser.consume("saml http://insecure.example.com/"), [])
     }
     @Test func testLogsRedactSecretsAndURLs() {
-        let safe = LogParser.redacted("password=secret cookie: token123 https://vpn.example.com/?token=123")
+        let safe = LogParser.redacted("password=secret cookie: token123 otp=654321 sessionid=abcxyz https://vpn.example.com/?token=123")
         expectFalse(safe.contains("secret")); expectFalse(safe.contains("token123")); expectFalse(safe.contains("token=123"))
+        expectFalse(safe.contains("654321")); expectFalse(safe.contains("abcxyz"))
+    }
+    @Test func testSystemDNSParserSkipsStaleFortiVPNPrimary() {
+        let sample = """
+        DNS configuration
+
+        resolver #1
+          nameserver[0] : 172.16.30.18
+          flags    : Supplemental, Request A records
+
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          nameserver[0] : 10.99.0.1
+          if_index : 18 (ppp0)
+
+        resolver #2
+          nameserver[0] : 192.168.1.1
+          nameserver[1] : 192.168.1.2
+          if_index : 14 (en0)
+        """
+        expectEqual(VPNEngine.parseSystemDNS(scutilDNS: sample, skipPrimaryIfFortiVPN: true), ["192.168.1.1", "192.168.1.2"])
+        expectEqual(VPNEngine.parseSystemDNS(scutilDNS: sample, skipPrimaryIfFortiVPN: false), ["172.16.30.18"])
+    }
+    @Test func testTunnelDownResetsReconnectState() {
+        var parser = LogParser()
+        _ = parser.consume("DEBUG: Found dns server 10.0.0.53 in xml config")
+        let url = URL(string: "https://vpn.example.com/remote/saml/start?x=1")!
+        expectEqual(parser.consume("SAML login: \(url)"), [.saml(url)])
+        expectEqual(parser.consume("INFO: Tunnel is down"), [.disconnected])
+        expectEqual(parser.dnsServers, [])
+        expectEqual(parser.consume("SAML login: \(url)"), [.saml(url)])
     }
     @Test func testLogBufferHandlesPartialUTF8() {
         var buffer = LogBuffer()

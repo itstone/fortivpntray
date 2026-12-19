@@ -5,6 +5,20 @@ public enum LogEvent: Equatable {
 }
 
 public struct LogParser {
+    private static let dnsServerRegex = try! NSRegularExpression(pattern: #"Found dns server ([0-9.]+)"#)
+    private static let dnsSuffixRegex = try! NSRegularExpression(pattern: #"Found dns suffix ([^\s]+)"#)
+    private static let ipRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"Got addresses: \[([0-9.]+)\]"#),
+        try! NSRegularExpression(pattern: #"local\s+IP address\s+([0-9.]+)"#),
+        try! NSRegularExpression(pattern: #"local IP is\s+([0-9.]+)"#),
+    ]
+    private static let certificateRegex = try! NSRegularExpression(pattern: #"(?i)(?:--trusted-cert[=\s]+|sha256:\s*)([0-9a-f:]{64,95})"#)
+    private static let urlRegex = try! NSRegularExpression(pattern: #"(https?://[^\s\"'<>]+)"#)
+    private static let redactRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?i)(password|passwd|cookie|authorization|token|SAMLResponse|otp|pem-passphrase|sessionid)\s*[:=]\s*\S+"#),
+        try! NSRegularExpression(pattern: #"https?://[^\s]+"#),
+    ]
+
     public private(set) var dnsServers: [String] = []
     public private(set) var dnsSuffixes: [String] = []
     public private(set) var localIP: String?
@@ -13,28 +27,41 @@ public struct LogParser {
     private var reportedCertificates: Set<String> = []
     private var reportedURLs: Set<URL> = []
     public init() {}
+    public mutating func resetForReconnect() {
+        dnsServers = []
+        dnsSuffixes = []
+        certificateFailed = false
+        reportedCertificates = []
+        reportedURLs = []
+    }
     public mutating func consume(_ line: String) -> [LogEvent] {
         var events: [LogEvent] = []
         if line.contains("ERROR:") { lastError = Self.redacted(line) }
-        if let ip = Self.capture(#"Found dns server ([0-9.]+)"#, line), Validation.ipv4(ip), !dnsServers.contains(ip) { dnsServers.append(ip) }
-        if let suffixes = Self.capture(#"Found dns suffix ([^\s]+)"#, line) {
+        if let ip = Self.capture(Self.dnsServerRegex, line), Validation.ipv4(ip), !dnsServers.contains(ip) { dnsServers.append(ip) }
+        if let suffixes = Self.capture(Self.dnsSuffixRegex, line) {
             for suffix in suffixes.split(whereSeparator: { $0 == ";" || $0 == "," }).map(String.init) where Validation.hostname(suffix) && !dnsSuffixes.contains(suffix) {
                 dnsSuffixes.append(suffix)
             }
         }
-        for pattern in [#"Got addresses: \[([0-9.]+)\]"#, #"local\s+IP address\s+([0-9.]+)"#, #"local IP is\s+([0-9.]+)"#] {
-            if let ip = Self.capture(pattern, line), Validation.ipv4(ip) { localIP = ip }
+        for regex in Self.ipRegexes {
+            if let ip = Self.capture(regex, line), Validation.ipv4(ip) { localIP = ip }
         }
         if line.contains("Gateway certificate validation failed") { certificateFailed = true }
-        if certificateFailed, let digest = Self.capture(#"(?i)(?:--trusted-cert[=\s]+|sha256:\s*)([0-9a-f:]{64,95})"#, line)?.replacingOccurrences(of: ":", with: "").lowercased(), Validation.digest(digest), reportedCertificates.insert(digest).inserted {
-            events.append(.certificate(digest))
+        if certificateFailed, let rawDigest = Self.capture(Self.certificateRegex, line) {
+            let digest = Validation.normalizedDigest(rawDigest)
+            if Validation.digest(digest), reportedCertificates.insert(digest).inserted {
+                events.append(.certificate(digest))
+            }
         }
-        if line.lowercased().contains("saml"), let raw = Self.capture(#"(https?://[^\s\"'<>]+)"#, line), let url = URL(string: raw), let host = url.host,
+        if line.lowercased().contains("saml"), let raw = Self.capture(Self.urlRegex, line), let url = URL(string: raw), let host = url.host,
            (url.scheme == "https" || host == "127.0.0.1" || host == "localhost"), reportedURLs.insert(url).inserted {
             events.append(.saml(url))
         }
         if line.contains("Tunnel is up and running") { events.append(.connected(localIP ?? "unknown")) }
-        if line.contains("Tunnel is down") { events.append(.disconnected) }
+        if line.contains("Tunnel is down") {
+            resetForReconnect()
+            events.append(.disconnected)
+        }
         return events
     }
     public func effectiveDNS(fallback: [String]) -> [String] {
@@ -43,13 +70,19 @@ public struct LogParser {
     }
     public static func redacted(_ line: String) -> String {
         var text = line
-        for pattern in [#"(?i)(password|passwd|cookie|authorization|token|SAMLResponse)\s*[:=]\s*\S+"#, #"https?://[^\s]+"#] {
-            text = text.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
+        for regex in redactRegexes {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "[redacted]")
         }
         return text
     }
     public static func capture(_ pattern: String, _ line: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), let range = Range(match.range(at: 1), in: line) else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return capture(regex, line)
+    }
+    private static func capture(_ regex: NSRegularExpression, _ line: String) -> String? {
+        guard let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let range = Range(match.range(at: 1), in: line) else { return nil }
         return String(line[range])
     }
 }

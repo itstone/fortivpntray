@@ -24,6 +24,7 @@ async fn main() {
         }
         _ = shutdown_signal() => {
             log::info!("Shutdown signal received, cleaning up");
+            handlers::shutdown_active_vpn();
             // Remove socket file on clean shutdown
             let socket_path = Path::new(server::SOCKET_PATH);
             if socket_path.exists() {

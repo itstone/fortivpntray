@@ -27,6 +27,24 @@ private enum Appearance {
     })
 }
 
+private struct ThemeColorSchemeModifier: ViewModifier {
+    let scheme: ColorScheme?
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let scheme {
+            content.preferredColorScheme(scheme).environment(\.colorScheme, scheme)
+        } else {
+            content.preferredColorScheme(nil)
+        }
+    }
+}
+
+private extension View {
+    func applyColorScheme(_ scheme: ColorScheme?) -> some View {
+        modifier(ThemeColorSchemeModifier(scheme: scheme))
+    }
+}
+
 private struct Backdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -62,9 +80,11 @@ private struct InputStyle: ViewModifier {
 
 struct MainView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var editing: VPNProfile?
     @State private var aboutVisible = false
     private var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? model.t("Unknown") }
+    private var isDark: Bool { (model.colorScheme ?? systemColorScheme) == .dark }
     init(model: AppModel, editing: VPNProfile? = nil, aboutVisible: Bool = false) {
         self.model = model
         _editing = State(initialValue: editing)
@@ -72,7 +92,7 @@ struct MainView: View {
     }
     var body: some View {
         ZStack {
-            if model.settings.theme == .dark {
+            if isDark {
                 Backdrop()
                 Appearance.shade(0.48)
             } else {
@@ -99,12 +119,11 @@ struct MainView: View {
                     footer
                 }
             }
-            if model.tab == "logs" { logOverlay }
+            if model.tab == "logs" { LogOverlayView(model: model) }
         }
         .frame(width: 400, height: 560)
         .ignoresSafeArea()
-        .preferredColorScheme(model.colorScheme)
-        .environment(\.colorScheme, model.colorScheme)
+        .applyColorScheme(model.colorScheme)
         .environment(\.locale, Locale(identifier: model.settings.language.rawValue))
         .foregroundStyle(Color.primary.opacity(0.88))
         .sheet(item: $model.certificate) { prompt in
@@ -113,11 +132,11 @@ struct MainView: View {
                 Text(model.t("Compare this SHA256 fingerprint with your administrator before trusting the gateway.")).font(.callout)
                 Text(prompt.digest).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 HStack {
-                    Button(model.t("Cancel")) { model.certificate = nil; model.disconnect() }
+                    Button(model.t("Cancel")) { model.cancelCertificatePrompt() }
                     Spacer()
                     Button(model.t("Trust and Reconnect")) { model.trustCertificate(prompt) }
                 }
-            }.padding(20).frame(width: 340).preferredColorScheme(model.colorScheme)
+            }.padding(20).frame(width: 340).applyColorScheme(model.colorScheme)
         }
         // Presenting an alert on a hidden NSWindow makes AppKit order it front.
         // Keep tray errors pending until the user explicitly opens the window.
@@ -191,21 +210,6 @@ struct MainView: View {
         .padding(.horizontal, 16).frame(height: 34)
         .background(Appearance.shade(0.2)).overlay(alignment: .top) { Rectangle().fill(Appearance.border).frame(height: 1) }
     }
-    private var logOverlay: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(model.t("Connection Logs")).font(.headline)
-                Spacer()
-                Button(model.t("Clear")) { model.logs = [] }.buttonStyle(.plain).foregroundStyle(Appearance.secondary)
-                Button { model.tab = "connection" } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel(model.t("Close logs"))
-            }
-            ScrollView {
-                Text(model.logs.isEmpty ? model.t("No logs yet.") : model.logs.joined(separator: "\n"))
-                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }.padding(16).padding(.top, 28).background(Appearance.logBackground)
-    }
     private var about: some View {
         VStack(spacing: 16) {
             panelHeader("About", localizer: model.localizer) { aboutVisible = false }
@@ -225,12 +229,67 @@ struct MainView: View {
     }
 }
 
+private struct LogOverlayView: View {
+    @ObservedObject var model: AppModel
+    @State private var copied = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text(model.t("Connection Logs")).font(.headline)
+                Spacer()
+                Button(model.t(copied ? "Copied" : "Copy")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(model.logs.joined(separator: "\n"), forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(copied ? Appearance.download : Appearance.secondary)
+                .disabled(model.logs.isEmpty)
+                .accessibilityLabel(model.t("Copy logs"))
+                Button(model.t("Clear")) { model.logs = []; copied = false }
+                    .buttonStyle(.plain).foregroundStyle(Appearance.secondary)
+                    .disabled(model.logs.isEmpty)
+                Button { model.tab = "connection" } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).accessibilityLabel(model.t("Close logs"))
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if model.logs.isEmpty {
+                        Text(model.t("No logs yet."))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Appearance.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(model.logs.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Color.clear.frame(height: 1).id("log-bottom")
+                        }
+                    }
+                }
+                .onAppear {
+                    if !model.logs.isEmpty { proxy.scrollTo("log-bottom", anchor: .bottom) }
+                }
+                .onChange(of: model.logs.count) { count in
+                    if count > 0 { proxy.scrollTo("log-bottom", anchor: .bottom) }
+                }
+            }
+        }.padding(16).padding(.top, 28).background(Appearance.logBackground)
+    }
+}
+
 struct ConnectionCard: View {
     @ObservedObject var model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
     private var statusColor: Color {
         switch model.phase {
         case .connected: return .green
-        case .connecting, .waiting: return model.settings.theme == .dark ? .yellow : .orange
+        case .connecting, .waiting: return colorScheme == .dark ? .yellow : .orange
         case .disconnecting: return .orange
         case .failed: return .red
         case .disconnected: return Color(red: 0.61, green: 0.64, blue: 0.69)
@@ -280,9 +339,12 @@ struct ConnectionCard: View {
 
 struct TrayView: View {
     @ObservedObject var model: AppModel
+    @Environment(\.colorScheme) private var systemColorScheme
     let openWindow: () -> Void
+    let openLogs: () -> Void
     let openSettings: () -> Void
     let quit: () -> Void
+    private var isDark: Bool { (model.colorScheme ?? systemColorScheme) == .dark }
     var body: some View {
         VStack(spacing: 12) {
             ConnectionCard(model: model)
@@ -291,9 +353,35 @@ struct TrayView: View {
                     ForEach(model.profiles) { profile in Text(profile.name).tag(Optional(profile.id)) }
                 }.disabled(model.helperBusy)
             }
-            if model.error != nil || model.certificate != nil {
-                Button(model.t("Open window to review connection message…"), action: openWindow)
-                    .font(.caption).foregroundStyle(.orange)
+            if model.certificate != nil {
+                Button(model.t("Open window to verify gateway certificate…"), action: openWindow)
+                    .font(.caption).foregroundStyle(Appearance.upload)
+            } else if let error = model.error {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11)).foregroundStyle(Appearance.upload)
+                            .padding(.top, 1)
+                        Text(model.message(error))
+                            .font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.85))
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button { model.error = nil } label: {
+                            Image(systemName: "xmark").font(.system(size: 10))
+                        }.buttonStyle(.plain).foregroundStyle(Appearance.secondary)
+                            .accessibilityLabel(model.t("Dismiss"))
+                    }
+                    HStack(spacing: 10) {
+                        Button(model.t("Open Logs"), action: openLogs)
+                            .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Appearance.blue)
+                        Button(model.t("Open window to review connection message…"), action: openWindow)
+                            .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Appearance.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(10)
+                .background(Appearance.upload.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Appearance.upload.opacity(0.25)))
             }
             HStack {
                 Button(model.t("Open Window"), action: openWindow)
@@ -303,9 +391,9 @@ struct TrayView: View {
                 Button(model.t("Quit"), action: quit)
             }.buttonStyle(.borderless).font(.system(size: 12))
         }.padding(16).frame(width: 400)
-            .background(model.settings.theme == .dark ? Color(red: 0.035, green: 0.075, blue: 0.085) : Color(nsColor: .windowBackgroundColor))
-            .foregroundStyle(Color.primary.opacity(0.88)).preferredColorScheme(model.colorScheme)
-            .environment(\.colorScheme, model.colorScheme)
+            .background(isDark ? Color(red: 0.035, green: 0.075, blue: 0.085) : Color(nsColor: .windowBackgroundColor))
+            .foregroundStyle(Color.primary.opacity(0.88))
+            .applyColorScheme(model.colorScheme)
             .environment(\.locale, Locale(identifier: model.settings.language.rawValue))
     }
 }
@@ -382,7 +470,7 @@ struct ProfileEditor: View {
                         do {
                             guard let port = Int(portText), (1...65535).contains(port) else { throw VPNError("Enter a port between 1 and 65535.") }
                             profile.port = port
-                            profile.trustedCerts = lines(certificates)
+                            profile.trustedCerts = lines(certificates).map(Validation.normalizedDigest)
                             profile.extraArgs = lines(extraArguments)
                             try model.save(profile, password: password)
                             onDone()
@@ -418,6 +506,7 @@ struct SettingsView: View {
                     vpnEngine
                     connectionHelper
                     connectionOptions
+                    startup
                 }
                 .buttonStyle(.bordered).controlSize(.regular)
                 .font(.system(size: 12))
@@ -437,7 +526,11 @@ struct SettingsView: View {
         } message: {
             Text(model.t("This removes the background connection helper. VPN connections will be unavailable until you reinstall it. Your profiles and saved passwords will be kept. macOS will request administrator permission."))
         }
-        .onAppear { model.refreshDependencies(); if !model.smokeTest { model.refreshHelper() } }
+        .onAppear {
+            model.refreshDependencies()
+            model.refreshLaunchAtLogin()
+            if !model.smokeTest { model.refreshHelper() }
+        }
     }
     private var interface: some View {
         section("Interface") {
@@ -454,6 +547,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.t("Appearance")).foregroundStyle(Appearance.secondary)
                 Picker(model.t("Appearance"), selection: $model.settings.theme) {
+                    Text(model.t("System")).tag(AppTheme.system)
                     Text(model.t("Dark")).tag(AppTheme.dark)
                     Text(model.t("Light")).tag(AppTheme.light)
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: .infinity)
@@ -541,9 +635,10 @@ struct SettingsView: View {
             Toggle(isOn: $model.settings.debugMode) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(model.t("Debug mode")).font(.system(size: 13))
-                    caption("Show detailed connection logs.")
+                    caption("Show detailed connection logs. Applies immediately.")
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.toggleStyle(.switch).disabled(!model.storageAvailable)
+                .onChange(of: model.settings.debugMode) { _ in model.saveSettings() }
             Divider()
             Toggle(isOn: $model.settings.dnsFallback) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -551,6 +646,31 @@ struct SettingsView: View {
                     caption("Use system DNS only when the VPN supplies none. Changes apply to the next connection.")
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.toggleStyle(.switch).disabled(!model.storageAvailable)
+                .onChange(of: model.settings.dnsFallback) { _ in model.saveSettings() }
+        }
+    }
+    private var startup: some View {
+        section("Startup") {
+            Toggle(isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) })) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.t("Launch at login")).font(.system(size: 13))
+                    caption(model.launchAtLoginNeedsApproval
+                            ? "Approve fortivpntray in System Settings → General → Login Items."
+                            : "Start fortivpntray automatically when you sign in to macOS.")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.toggleStyle(.switch)
+            if let feedback = model.launchAtLoginFeedback {
+                Text(model.message(feedback)).font(.system(size: 11)).foregroundStyle(Appearance.upload)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            Divider()
+            Toggle(isOn: $model.settings.startInMenuBar) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.t("Start in menu bar")).font(.system(size: 13))
+                    caption("Keep the main window hidden on launch and access the VPN from the menu bar.")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.toggleStyle(.switch).disabled(!model.storageAvailable)
+                .onChange(of: model.settings.startInMenuBar) { _ in model.saveSettings() }
         }
     }
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
