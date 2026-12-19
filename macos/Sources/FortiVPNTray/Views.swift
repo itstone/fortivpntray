@@ -295,31 +295,53 @@ struct ConnectionCard: View {
         case .disconnected: return Color(red: 0.61, green: 0.64, blue: 0.69)
         }
     }
+    private var activeProfileName: String? {
+        let name = (model.profiles.first { $0.id == model.activeID } ?? model.selected)?.name
+        return (name?.isEmpty == false) ? name : nil
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Circle().fill(statusColor).frame(width: 12, height: 12)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Circle().fill(statusColor).frame(width: 10, height: 10)
                 Text(model.t(model.phase == .waiting ? "Waiting for SAML login…" : model.phase.rawValue))
-                    .font(.system(size: 14, weight: .medium))
-                Spacer()
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .layoutPriority(1)
+                if model.phase == .connected, let name = activeProfileName {
+                    Text("·")
+                        .foregroundStyle(Appearance.secondary)
+                    Text(name)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Appearance.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 6)
+                if model.phase == .connected, let since = model.since {
+                    Text(since, style: .timer)
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(Appearance.secondary)
+                        .layoutPriority(1)
+                }
             }
             if model.phase == .connected {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text((model.profiles.first { $0.id == model.activeID } ?? model.selected)?.name ?? "")
-                    Text(model.f("IP: %@", model.ip))
-                    if let since = model.since { Text(since, style: .timer).monospacedDigit() }
-                    TrafficChart(samples: model.trafficHistory, localizer: model.localizer).padding(.top, 5)
+                VStack(alignment: .leading, spacing: 5) {
+                    TrafficChart(
+                        samples: model.trafficHistory,
+                        localizer: model.localizer,
+                        leadingLabel: model.f("IP: %@", model.ip)
+                    )
                     HStack {
                         Text(model.f("● %@ down", StatisticsFormatter.speed(model.downloadRate))).foregroundStyle(Appearance.download)
                         Spacer()
                         Text(model.f("● %@ up", StatisticsFormatter.speed(model.uploadRate))).foregroundStyle(Appearance.upload)
-                    }.font(.system(size: 11))
+                    }.font(.system(size: 11)).monospacedDigit()
                     HStack {
                         Text(model.f("%@ received", StatisticsFormatter.bytes(model.received)))
                         Spacer()
                         Text(model.f("%@ sent", StatisticsFormatter.bytes(model.sent)))
-                    }.font(.system(size: 10)).foregroundStyle(Appearance.secondary)
-                }.font(.system(size: 12)).foregroundStyle(Appearance.secondary).padding(.leading, 20)
+                    }.font(.system(size: 10)).foregroundStyle(Appearance.secondary).monospacedDigit()
+                }
             }
             if let url = model.samlURL {
                 Button(model.t("Open SAML sign-in in browser")) { NSWorkspace.shared.open(url) }
@@ -331,7 +353,7 @@ struct ConnectionCard: View {
             .buttonStyle(FilledButton(color: model.hasSession ? Appearance.disconnect : Appearance.blue))
             .disabled(model.phase == .disconnecting || model.helperBusy || (!model.hasSession && (model.selected == nil || !model.storageAvailable)))
         }
-        .padding(16)
+        .padding(14)
         .background(Appearance.shade(0.4), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(model.hasSession ? statusColor.opacity(0.2) : Appearance.border))
     }
@@ -750,10 +772,25 @@ struct OpenSourceView: View {
 private struct TrafficChart: View {
     let samples: [AppModel.TrafficSample]
     let localizer: AppLocalizer
+    var leadingLabel: String? = nil
     private var maximum: Double { max(1024, samples.map { max($0.download, $0.upload) }.max() ?? 0) }
     var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            Text(StatisticsFormatter.speed(maximum)).font(.system(size: 10)).foregroundStyle(Appearance.secondary)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let leadingLabel {
+                    Text(leadingLabel)
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(Appearance.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(StatisticsFormatter.speed(maximum))
+                    .font(.system(size: 10))
+                    .monospacedDigit()
+                    .foregroundStyle(Appearance.secondary)
+            }
             Canvas { context, size in
                 var grid = Path()
                 grid.move(to: CGPoint(x: 0, y: size.height / 2))
@@ -776,7 +813,7 @@ private struct TrafficChart: View {
                     context.fill(area, with: .color(color.opacity(0.18)))
                     context.stroke(line, with: .color(color.opacity(0.7)), lineWidth: 1)
                 }
-            }.frame(height: 80).overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.05)))
+            }.frame(height: 76).overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.05)))
         }.accessibilityLabel(localizer.text("Download and upload history, last two minutes"))
     }
 }

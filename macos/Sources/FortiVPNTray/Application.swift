@@ -41,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let popover = NSPopover()
     private var pendingTrayOpen: Task<Void, Never>?
     private var trayController: NSHostingController<TrayView>!
+    private var globalClickMonitor: Any?
+    private var localEventMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if !smokeTest, let existing = NSRunningApplication.runningApplications(withBundleIdentifier: AppIdentity.identifier).first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }), let url = existing.bundleURL {
@@ -77,12 +79,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             quit: { NSApp.terminate(nil) }))
         popover.contentViewController = trayController
         popover.delegate = self
-        popover.behavior = .transient
+        // Use applicationDefined so clicking the status bar button does not dismiss
+        // on mouseDown and immediately reopen on button action.
+        popover.behavior = .applicationDefined
         // Immediate transitions keep rapid status-button/window actions deterministic.
         popover.animates = false
         popover.appearance = model.nsAppearance
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePopover)
+        statusItem.button?.sendAction(on: [.leftMouseDown])
+        model.onSessionConnected = { [weak self] in
+            self?.dismissPresentedUIOnConnect()
+        }
         applyPresentationPreferences()
         refreshStatusIcon()
         subscription = model.objectWillChange.sink { [weak self] _ in
@@ -133,17 +141,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return true
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        model.mainWindowVisible = false
-        sender.orderOut(nil)
-        NSApp.setActivationPolicy(.accessory)
+        hideMainWindow()
         return false
+    }
+    private func hideMainWindow() {
+        guard let window else { return }
+        model.mainWindowVisible = false
+        window.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+    }
+    private func dismissPresentedUIOnConnect() {
+        pendingTrayOpen?.cancel()
+        pendingTrayOpen = nil
+        closePopover()
+        if let window, window.isVisible || window.isMiniaturized {
+            hideMainWindow()
+        }
     }
     @objc func showWindow() {
         guard let window else { return }
         pendingTrayOpen?.cancel()
         pendingTrayOpen = nil
-        popover.close()
-        model.trayPopoverVisible = false
+        closePopover()
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -153,12 +172,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc private func openSettings() { showWindow(); model.licensesVisible = false; model.tab = "connection"; model.settingsVisible = true }
     @objc private func openLogs() { showWindow(); model.licensesVisible = false; model.settingsVisible = false; model.tab = "logs" }
     @objc private func showLicenses() { showWindow(); model.licensesVisible = true }
+    func applicationDidResignActive(_ notification: Notification) {
+        if popover.isShown && !isMouseInsideStatusButton() {
+            closePopover()
+        }
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        removePopoverMonitors()
+    }
     func popoverWillShow(_ notification: Notification) {
         // Keep the panel on the clicked desktop, including another app's full-screen Space.
         trayController.view.window?.collectionBehavior.formUnion([.moveToActiveSpace, .canJoinAllApplications])
         model.trayPopoverVisible = true
     }
     func popoverDidClose(_ notification: Notification) {
+        removePopoverMonitors()
+        model.trayPopoverVisible = false
+    }
+    private func isMouseInsideStatusButton() -> Bool {
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return false }
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        let rectOnScreen = buttonWindow.convertToScreen(rectInWindow)
+        return rectOnScreen.contains(NSEvent.mouseLocation)
+    }
+    private func installPopoverMonitors() {
+        removePopoverMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.popover.isShown, !self.isMouseInsideStatusButton() else { return }
+                self.closePopover()
+            }
+        }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { // Escape
+                    self.closePopover()
+                    return nil
+                }
+                return event
+            }
+            if self.isMouseInsideStatusButton() {
+                return event
+            }
+            let statusWindow = self.statusItem?.button?.window
+            let popoverWindow = self.trayController?.view.window
+            if let targetWindow = event.window {
+                let isStatusButton = (targetWindow === statusWindow)
+                let isPopoverOrMenu = (targetWindow === popoverWindow)
+                    || (popoverWindow?.childWindows?.contains(targetWindow) == true)
+                    || targetWindow.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
+                if !isStatusButton && !isPopoverOrMenu {
+                    self.closePopover()
+                }
+            }
+            return event
+        }
+    }
+    private func removePopoverMonitors() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+            self.localEventMonitor = nil
+        }
+    }
+    private func closePopover() {
+        removePopoverMonitors()
+        if popover.isShown {
+            popover.close()
+        }
         model.trayPopoverVisible = false
     }
     @objc private func togglePopover() {
@@ -171,8 +256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if popover.isShown {
             // AppKit can still report a shown popover after its window was ordered out.
             let wasVisible = trayController.view.window.map { $0.isVisible && $0.isOnActiveSpace } ?? false
-            popover.close()
-            model.trayPopoverVisible = false
+            closePopover()
             if wasVisible { return }
         }
         // AppKit ignores show() while the menu bar is still positioning the button.
@@ -195,6 +279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         guard popover.isShown else { return }
         model.trayPopoverVisible = true
+        installPopoverMonitors()
         // Accessory apps can interact with the popover without acquiring a Dock tile.
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
@@ -411,6 +496,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         model.trafficHistory = (0..<60).map { (index: Int) -> AppModel.TrafficSample in
             .init(download: index % 7 == 0 ? Double(index * 180) : 0, upload: index % 9 == 0 ? Double(index * 70) : 0)
         }
+        // Verify connecting auto-dismisses both the tray popover and main window.
+        model.phase = .connecting
+        statusItem.button?.performClick(nil)
+        checks["connectingOpensTrayForAutoDismissCheck"] = popover.isShown && !window.isVisible
+        model.handleConnected(address: "10.2.3.4")
+        checks["connectedDismissesTrayPopover"] = !popover.isShown && !window.isVisible && NSApp.activationPolicy() == .accessory
+        model.phase = .connecting
+        showWindow()
+        checks["connectingShowsWindowForAutoDismissCheck"] = window.isVisible && NSApp.activationPolicy() == .regular
+        model.handleConnected(address: "10.2.3.4")
+        checks["connectedDismissesMainWindow"] = !window.isVisible && !popover.isShown && NSApp.activationPolicy() == .accessory
+        // Verify Escape dismisses an open tray popover and a second status click closes it.
         statusItem.button?.performClick(nil)
         checks["connectedClickShowsTray"] = popover.isShown && trayController.view.window?.isVisible == true
         statusItem.button?.performClick(nil)
@@ -444,7 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         checks["telemetryDoesNotResetStatusTooltip"] = tooltipObservation != nil && tooltipUpdates == 0
         checks["telemetryPreservesStatusIcon"] = connectedIcon != nil && statusItem.button?.image === connectedIcon
         checks["traySeesUpdatedTelemetry"] = trayController.rootView.model.downloadRate == 4096
-        checks["connectedCardFitsPopover"] = popover.contentSize.height > 300 && popover.contentSize.height < 560
+        checks["connectedCardFitsPopover"] = popover.contentSize.height > 230 && popover.contentSize.height < 420
         checks["traySnapshot"] = snapshot(trayController.view, name: "tray")
         // A transient popover may already have dismissed on an external focus
         // change during rendering. Do not accidentally reopen it in a close check.

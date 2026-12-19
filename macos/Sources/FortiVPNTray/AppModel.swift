@@ -59,6 +59,7 @@ final class AppModel: ObservableObject {
     private var sessionBaseSent: UInt64 = 0
     private var isInitializing = true
     let smokeTest: Bool
+    var onSessionConnected: (() -> Void)?
     var localizer: AppLocalizer { AppLocalizer(language: settings.language) }
     func t(_ key: String) -> String { localizer.text(key) }
     func f(_ key: String, _ arguments: String...) -> String {
@@ -206,7 +207,7 @@ final class AppModel: ObservableObject {
                     for event in result.events {
                         switch event {
                         case .connected(let address):
-                            phase = .connected; ip = address; since = since ?? Date(); samlURL = nil
+                            handleConnected(address: address)
                         case .disconnected:
                             if phase == .connected { phase = .connecting }
                             downloadRate = 0; uploadRate = 0; previousSample = nil
@@ -241,6 +242,16 @@ final class AppModel: ObservableObject {
                 self.error = error.localizedDescription
                 appendLog(error.localizedDescription)
             }
+        }
+    }
+    func handleConnected(address: String) {
+        let wasConnected = (phase == .connected)
+        phase = .connected
+        ip = address
+        since = since ?? Date()
+        samlURL = nil
+        if !wasConnected {
+            onSessionConnected?()
         }
     }
     func disconnect() {
