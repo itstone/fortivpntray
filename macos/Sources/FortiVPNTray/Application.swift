@@ -71,6 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         // so AppKit does not add title-bar height to the 400 x 560 design.
         window.setFrame(NSRect(x: 0, y: 0, width: 400, height: 560), display: false)
         window.center()
+        if smokeTest {
+            // Keep smoke-test windows non-interactive and invisible so automated checks
+            // never steal focus or interrupt the user's desktop session.
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         trayController = NSHostingController(rootView: TrayView(model: model,
             openWindow: { [weak self] in self?.showWindow() },
@@ -144,6 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         hideMainWindow()
         return false
     }
+    func windowWillBeginSheet(_ notification: Notification) {
+        guard smokeTest else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.window?.attachedSheet?.alphaValue = 0
+            self?.window?.attachedSheet?.ignoresMouseEvents = true
+        }
+    }
     private func hideMainWindow() {
         guard let window else { return }
         model.mainWindowVisible = false
@@ -165,9 +178,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         closePopover()
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
         model.mainWindowVisible = true
-        NSApp.activate(ignoringOtherApps: true)
+        if smokeTest {
+            window.orderBack(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
     @objc private func openSettings() { showWindow(); model.licensesVisible = false; model.tab = "connection"; model.settingsVisible = true }
     @objc private func openLogs() { showWindow(); model.licensesVisible = false; model.settingsVisible = false; model.tab = "logs" }
@@ -183,6 +200,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func popoverWillShow(_ notification: Notification) {
         // Keep the panel on the clicked desktop, including another app's full-screen Space.
         trayController.view.window?.collectionBehavior.formUnion([.moveToActiveSpace, .canJoinAllApplications])
+        if smokeTest {
+            trayController.view.window?.alphaValue = 0
+            trayController.view.window?.ignoresMouseEvents = true
+        }
         model.trayPopoverVisible = true
     }
     func popoverDidClose(_ notification: Notification) {
@@ -279,10 +300,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         guard popover.isShown else { return }
         model.trayPopoverVisible = true
-        installPopoverMonitors()
-        // Accessory apps can interact with the popover without acquiring a Dock tile.
-        NSApp.activate(ignoringOtherApps: true)
-        popover.contentViewController?.view.window?.makeKey()
+        if smokeTest {
+            popover.contentViewController?.view.window?.alphaValue = 0
+            popover.contentViewController?.view.window?.ignoresMouseEvents = true
+        } else {
+            installPopoverMonitors()
+            // Accessory apps can interact with the popover without acquiring a Dock tile.
+            NSApp.activate(ignoringOtherApps: true)
+            popover.contentViewController?.view.window?.makeKey()
+        }
     }
     private func resizePopoverIfNeeded() {
         guard popover.isShown else { return }
@@ -569,7 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let editView = NSHostingView(rootView: MainView(model: model, editing: additional))
         window.orderOut(nil)
         window.contentView = editView
-        window.makeKeyAndOrderFront(nil)
+        window.orderBack(nil)
         try? await Task.sleep(nanoseconds: 250_000_000)
         checks["editProfileSnapshot"] = snapshot(editView, name: "edit-profile")
         do {
@@ -681,13 +707,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         model.error = "ERROR: Gateway certificate validation failed."
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["chineseLightCertificateSheet"] = window.attachedSheet != nil && window.attachedSheet?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua
+        window.attachedSheet?.alphaValue = 0
+        window.attachedSheet?.ignoresMouseEvents = true
         model.cancelCertificatePrompt()
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["cancelCertificateClearsPendingError"] = model.certificate == nil && model.error == nil && window.attachedSheet == nil
         model.error = "Helper unavailable. Install or repair it in Settings before connecting."
         try? await Task.sleep(nanoseconds: 300_000_000)
         checks["chineseLightErrorAlert"] = window.attachedSheet != nil && window.attachedSheet?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua
+        window.attachedSheet?.alphaValue = 0
+        window.attachedSheet?.ignoresMouseEvents = true
         model.error = nil
+        checks["smokeTestNeverStealsFocus"] = !NSApp.isActive
         let data = try! JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted, .sortedKeys])
         print(String(decoding: data, as: UTF8.self))
         fflush(stdout)
